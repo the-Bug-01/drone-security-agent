@@ -65,13 +65,11 @@ class SecurityAgent:
         self.logs += logs
         return res
 
-    def run(self, frames: list[Frame], workers: int = 8) -> list[FrameResult]:
+    def run(self, frames: list[Frame]) -> list[FrameResult]:
         """Process frames in time order. Extraction is stateless, so with an LLM backend it is
-        prefetched in parallel; memory, rules and indexing stay strictly sequential."""
+        batched (many frames per request); memory, rules and indexing stay strictly sequential."""
         if isinstance(self.extractor, LLMExtractor) and len(frames) > 1:
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(workers) as pool:
-                all_dets = list(pool.map(lambda f: self.extractor.extract(f.description), frames))
+            all_dets = self.extractor.extract_many([f.description for f in frames])
             return [self.process(f, d) for f, d in zip(frames, all_dets)]
         return [self.process(f) for f in frames]
 

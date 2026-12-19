@@ -72,11 +72,28 @@ def test_llm_extractor_falls_back_to_rules_on_error():
 def test_llm_extractor_parses_structured_output():
     class Fake:
         label = "fake"
+        calls = 0
         def json(self, prompt, schema):
-            return {"objects": [{"obj_type": "vehicle", "color": "blue", "make": "Ford", "model": "F-150",
-                                 "vehicle_class": "truck", "action": "entering", "attributes": [], "count": 1}]}
-    d = LLMExtractor(Fake()).extract("Navy pickup rolls in")[0]
-    assert d.label == "blue Ford F150" and d.action == "entering"
+            Fake.calls += 1
+            return {"frames": [{"frame": 1, "objects": [
+                {"obj_type": "vehicle", "color": "Blue", "make": "Ford", "model": "F-150", "vehicle_class": "truck",
+                 "action": "entering", "attributes": [], "count": 1}]}, {"frame": 2, "objects": []}]}
+    ex = LLMExtractor(Fake())
+    out = ex.extract_many(["Navy pickup rolls in", "Gate clear", "Navy pickup rolls in"])
+    assert out[0][0].label == "blue Ford F150" and out[0][0].action == "entering" and out[0][0].source == "llm"
+    assert out[1] == [] and out[2][0].label == "blue Ford F150"
+    assert Fake.calls == 1, "three frames, two unique, one batched request"
+    ex.extract("Gate clear")
+    assert Fake.calls == 1, "cached"
+
+
+def test_llm_extractor_falls_back_per_frame_when_frame_missing_from_reply():
+    class Partial:
+        label = "partial"
+        def json(self, prompt, schema):
+            return {"frames": [{"frame": 1, "objects": []}]}
+    out = LLMExtractor(Partial()).extract_many(["Lobby clear", "Blue Ford F150 spotted at garage."])
+    assert out[0] == [] and out[1][0].source == "rules-fallback"
 
 
 # ------------------------------------------------------------------ logging + memory

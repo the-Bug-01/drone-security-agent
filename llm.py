@@ -5,7 +5,7 @@ into the environment):
 
 * ``ANTHROPIC_API_KEY``  -> Claude (default model ``claude-opus-5-5``)
 * ``OPENAI_API_KEY``     -> OpenAI (default model ``gpt-4o-mini``)
-* ``GEMINI_API_KEY``     -> Google Gemini via its OpenAI-compatible endpoint (default ``gemini-2.0-flash``)
+* ``GEMINI_API_KEY``     -> Google Gemini via its OpenAI-compatible endpoint (default ``gemini-flash-latest``)
 * ``LLM_MODEL``          -> optional model override
 """
 from __future__ import annotations
@@ -67,16 +67,32 @@ class OpenAICompatClient(LLMClient):
 
         self.provider = provider
         self.model = model
-        self.client = OpenAI(api_key=api_key, base_url=base_url) if base_url else OpenAI(api_key=api_key)
+        kw = {"api_key": api_key, "max_retries": 5, "timeout": 90}
+        self.client = OpenAI(base_url=base_url, **kw) if base_url else OpenAI(**kw)
+        self._mode = "json_schema"  # downgraded automatically if the provider rejects it
 
     def json(self, prompt: str, schema: dict) -> dict:
-        resp = self.client.chat.completions.create(
-            model=self.model,
-            messages=[{"role": "system", "content": "Reply with one JSON object matching this schema: " + json.dumps(schema)},
-                      {"role": "user", "content": prompt}],
-            response_format={"type": "json_object"},
-        )
-        return _parse_json(resp.choices[0].message.content or "{}")
+        from openai import BadRequestError
+
+        sys_msg = {"role": "system", "content": "Reply with one JSON object only, matching this JSON schema: "
+                   + json.dumps(schema)}
+        for mode in ("json_schema", "json_object", "plain"):
+            if mode == "json_schema" and self._mode != "json_schema":
+                continue
+            if mode == "json_object" and self._mode == "plain":
+                continue
+            fmt = {"json_schema": {"type": "json_schema", "json_schema": {"name": "result", "schema": schema}},
+                   "json_object": {"type": "json_object"}}.get(mode)
+            try:
+                kwargs = {"response_format": fmt} if fmt else {}
+                resp = self.client.chat.completions.create(
+                    model=self.model, messages=[sys_msg, {"role": "user", "content": prompt}], **kwargs)
+                return _parse_json(resp.choices[0].message.content or "{}")
+            except BadRequestError:
+                self._mode = {"json_schema": "json_object", "json_object": "plain"}.get(mode, "plain")
+                if mode == "plain":
+                    raise
+        raise RuntimeError("no JSON mode worked")
 
     def text(self, prompt: str, system: str = "") -> str:
         msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
@@ -97,8 +113,9 @@ def get_client() -> LLMClient | None:
             return AnthropicClient(override)
         if os.environ.get("OPENAI_API_KEY"):
             return OpenAICompatClient("OpenAI", os.environ["OPENAI_API_KEY"], override or "gpt-4o-mini")
-        if os.environ.get("GEMINI_API_KEY"):
-            return OpenAICompatClient("Gemini", os.environ["GEMINI_API_KEY"], override or "gemini-2.0-flash",
+        gkey = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if gkey:
+            return OpenAICompatClient("Gemini", gkey, override or "gemini-flash-latest",
                                       base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
     except Exception:
         return None

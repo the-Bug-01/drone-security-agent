@@ -70,6 +70,7 @@ class Detection:
     count: int = 1
     confidence: float = 0.8
     entity_id: Optional[str] = None  # filled in by memory (cross-frame re-identification)
+    source: str = "rules"            # which extractor produced it: rules | llm | rules-fallback
 
     def signature(self) -> str:
         """Stable key used to re-identify the same object across frames."""

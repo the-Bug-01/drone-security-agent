@@ -154,49 +154,119 @@ EXTRACTION_SCHEMA = {
     "additionalProperties": False,
 }
 
-EXTRACTION_PROMPT = """You analyse one frame description from a security drone patrolling a warehouse campus.
-List every physical object that is actually present (ignore things described as absent, e.g. "no people").
+EXTRACTION_PROMPT = """You analyse frame descriptions from a security drone patrolling a warehouse campus.
+For EACH frame, list every physical object that is actually present (ignore things described as absent,
+e.g. "no people", "nobody visible").
 Rules:
-- obj_type: person, vehicle, animal, package, or door (doors/gates/shutters only when left open).
-- Vehicles: lowercase color; make and model in normal capitalisation (write Ford F-150 as make "Ford", model "F150");
-  vehicle_class one of truck, sedan, suv, van, car, motorcycle, bus.
-- action: the object's main activity using the allowed values. A package left behind is "unattended".
-- attributes: short visual cues useful to re-identify the object later, e.g. "dark hoodie", "backpack",
-  "flashlight", "hi-vis vest", "uniform", "lights off".
+- obj_type: person, vehicle, animal, package, or door (doors/gates/shutters only when left open or up).
+- Vehicles: lowercase basic colour (navy -> blue); make and model in normal capitalisation (Ford F-150 -> make
+  "Ford", model "F150"); vehicle_class one of truck, sedan, suv, van, car, motorcycle, bus (pickup -> truck,
+  hatchback -> car).
+- action, choose one: entering, exiting, parked, lingering, loitering, climbing, running, walking, unloading,
+  carrying, unattended, open. Lurking/pacing/hanging around -> loitering. Scaling a wall or fence -> climbing.
+  Idling or stopped -> parked. A package left behind -> unattended. Arrives/rolls in -> entering.
+- attributes: short visual cues that help re-identify the object later, from this list when they apply:
+  "dark hoodie", "backpack", "flashlight", "hi-vis vest", "uniform", "red jacket", "lights off".
+  (hooded -> "dark hoodie", torch -> "flashlight", headlights off -> "lights off").
 - count: how many of that object (default 1). Use null for unknown fields.
+Return one entry per frame with the same frame number.
 
-Frame: {text}"""
+Frames:
+{frames}"""
+
+OBJECT_SCHEMA = EXTRACTION_SCHEMA["properties"]["objects"]["items"]
+BATCH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "frames": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"frame": {"type": "integer"}, "objects": {"type": "array", "items": OBJECT_SCHEMA}},
+                "required": ["frame", "objects"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["frames"],
+    "additionalProperties": False,
+}
+
+
+_SHARED_CACHE: dict[str, dict[str, list[Detection]]] = {}  # per model label, survives dashboard reruns
 
 
 class LLMExtractor:
-    """LLM-backed extractor. Uses the provider configured in llm.py; falls back to rules on failure."""
+    """LLM-backed extractor.
+
+    * Batches many frames into one request (free-tier rate limits are ~10 requests/minute, and batching
+      cuts cost and latency roughly by the batch size).
+    * Caches by description, so repeated routine frames and re-runs cost nothing.
+    * Falls back to the rule extractor for any frame the LLM fails on, and records that it did.
+    """
+
+    BATCH = 25
 
     def __init__(self, client):
         self.client = client
         self.name = f"LLM ({client.label})"
         self.fallback = RuleExtractor()
         self.failures = 0
+        self.calls = 0
+        self.last_error = ""
+        self.cache = _SHARED_CACHE.setdefault(client.label, {})
 
     def extract(self, text: str) -> list[Detection]:
-        try:
-            data = self.client.json(EXTRACTION_PROMPT.format(text=text), EXTRACTION_SCHEMA)
-            dets = []
-            for o in data.get("objects", []):
-                d = Detection(
-                    obj_type=o["obj_type"], label="", color=(o.get("color") or None),
-                    make=o.get("make") or None, model=(o.get("model") or None),
-                    vehicle_class=o.get("vehicle_class") or None, action=o.get("action") or None,
-                    attributes=[a.lower() for a in o.get("attributes") or []], count=o.get("count") or 1,
-                    confidence=0.9,
-                )
-                if d.model:
-                    d.model = d.model.replace("-", "").upper() if re.fullmatch(r"f-?150", d.model, re.I) else d.model
-                d.label = _label(d)
-                dets.append(d)
-            return dets
-        except Exception:  # network, quota, malformed JSON: keep the pipeline running
-            self.failures += 1
-            return self.fallback.extract(text)
+        return self.extract_many([text])[0]
+
+    def extract_many(self, texts: list[str]) -> list[list[Detection]]:
+        todo = list(dict.fromkeys(t for t in texts if t not in self.cache))
+        for i in range(0, len(todo), self.BATCH):
+            chunk = todo[i:i + self.BATCH]
+            try:
+                self.calls += 1
+                listing = "\n".join(f"Frame {n}: {t}" for n, t in enumerate(chunk, start=1))
+                data = self.client.json(EXTRACTION_PROMPT.format(frames=listing), BATCH_SCHEMA)
+                by_no = {int(f.get("frame", 0)): f.get("objects") or [] for f in data.get("frames", [])}
+                for n, t in enumerate(chunk, start=1):
+                    if n in by_no:
+                        self.cache[t] = [self._to_det(o) for o in by_no[n]]
+            except Exception as e:  # network, quota, malformed JSON: keep the pipeline running
+                self.failures += 1
+                self.last_error = f"{type(e).__name__}: {str(e)[:300]}"
+        out = []
+        for t in texts:
+            if t not in self.cache:
+                dets = self.fallback.extract(t)
+                for d in dets:
+                    d.source = "rules-fallback"
+                out.append(dets)
+            else:
+                out.append([_copy(d) for d in self.cache[t]])
+        return out
+
+    @staticmethod
+    def _to_det(o: dict) -> Detection:
+        d = Detection(
+            obj_type=o.get("obj_type") or "person", label="", color=(o.get("color") or None),
+            make=o.get("make") or None, model=(o.get("model") or None),
+            vehicle_class=(o.get("vehicle_class") or "").lower() or None, action=o.get("action") or None,
+            attributes=[a.lower() for a in o.get("attributes") or []], count=o.get("count") or 1,
+            confidence=0.9, source="llm",
+        )
+        if d.color:
+            d.color = d.color.lower()
+        if d.model and re.fullmatch(r"f-?150", d.model, re.I):
+            d.model = "F150"
+        if d.obj_type == "vehicle" and d.model and not d.vehicle_class:
+            d.vehicle_class = "truck" if d.model == "F150" else None
+        d.label = _label(d)
+        return d
+
+
+def _copy(d: Detection) -> Detection:
+    from dataclasses import replace
+    return replace(d, attributes=list(d.attributes), entity_id=None)
 
 
 def _label(d: Detection) -> str:

@@ -11,7 +11,7 @@ import streamlit as st
 
 # Copy Streamlit secrets (if any) into the environment before the LLM layer reads it.
 try:
-    for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "LLM_MODEL"):
+    for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "LLM_MODEL"):
         if k in st.secrets and not os.environ.get(k):
             os.environ[k] = str(st.secrets[k])
 except Exception:
@@ -55,8 +55,9 @@ with st.sidebar:
     n_frames = st.slider("Frames in the day", 40, 120, 80, step=10)
     seed = st.number_input("Random seed (routine patrol frames)", 0, 999, 7)
     if llm:
-        st.success(f"LLM connected: {llm.label}")
-        use_llm = st.toggle("Use the LLM for object extraction", value=True)
+        st.success(f"🤖 LLM connected: {llm.label}")
+        use_llm = st.toggle("Use the LLM for object extraction", value=True,
+                            help="Off = offline rule extractor. Summary and Q&A still use the LLM.")
     else:
         st.info("Running offline: rule-based extractor and template answers. "
                 "Add an ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY secret to switch on the LLM.")
@@ -75,6 +76,19 @@ if run or st.session_state.get("key") != key:
         st.session_state.update(agent=agent, key=key, elapsed=time.time() - t0, chat=[],
                                 summary=agent.summary(), frame_idx=0)
 agent: SecurityAgent = st.session_state.agent
+
+with st.sidebar:
+    ex = agent.extractor
+    if hasattr(ex, "calls"):
+        n_llm = sum(1 for r in agent.results for d in r.detections if d.source == "llm")
+        n_fb = sum(1 for r in agent.results for d in r.detections if d.source == "rules-fallback")
+        st.caption(f"Extractor: **{ex.name}** · {ex.calls} batched LLM request(s) this session · "
+                   f"{n_llm} detections from the LLM, {n_fb} from the rules fallback")
+        if ex.failures or (n_fb and not n_llm):
+            st.error(f"⚠️ LLM extraction is NOT working: {ex.failures} request(s) failed, so frames used the rules "
+                     f"fallback. Last error: {ex.last_error or 'n/a'}")
+    else:
+        st.caption(f"Extractor: **{ex.name}**")
 
 
 # ---------------------------------------------------------------------------- header
@@ -113,7 +127,8 @@ with tabs[0]:
                     f"<br><br>“{f.description}”</div>", unsafe_allow_html=True)
         st.write("")
         chips = "".join(f"<span class='chip' style='--c:{TYPE_COLOR.get(d.obj_type,'#9c9c9c')}'>{d.obj_type}: "
-                        f"{d.label}{' · ' + d.action if d.action else ''}{' · ' + d.entity_id if d.entity_id else ''}</span>"
+                        f"{d.label}{' · ' + d.action if d.action else ''}{' · ' + d.entity_id if d.entity_id else ''}"
+                        f"{' · 🤖' if d.source == 'llm' else ''}</span>"
                         for d in res.detections) or "<span class='chip' style='--c:#444'>no objects</span>"
         st.markdown("**Detections** " + chips, unsafe_allow_html=True)
         tc = st.columns(4)
@@ -320,12 +335,19 @@ Three scenarios test different things:
                 t0 = time.time()
                 a.run(generate_frames(sc, n_frames=40 if "stress" in sc.lower() else 80))
                 e = a.evaluate()
-                rows.append({"scenario": sc, "extractor": mname, "detection recall": e["detection_recall"],
+                nfb = sum(1 for r in a.results for d in r.detections if d.source == "rules-fallback")
+                nllm = sum(1 for r in a.results for d in r.detections if d.source == "llm")
+                rows.append({"scenario": sc.split(" (")[0], "extractor": mname,
+                             "detections by LLM / by fallback": f"{nllm} / {nfb}" if client else "-", "detection recall": e["detection_recall"],
                              "detection precision": e["detection_precision"], "alert recall": e["alert_recall"],
                              "alert precision": e["alert_precision"], "seconds": round(time.time() - t0, 2),
                              "missed alerts": ", ".join(e["missed_alerts"]), "extra alerts": ", ".join(e["extra_alerts"])})
             prog.progress((i + 1) / len(SCENARIOS))
         st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+        bad = [r for r in rows if r["detections by LLM / by fallback"] not in ("-",) and
+               r["detections by LLM / by fallback"].startswith("0 /")]
+        if bad:
+            st.error("The LLM rows fell back to the rules, so they are not real LLM results. Check the error in the sidebar.")
         if not llm:
             st.info("Only the offline extractor ran. Connect an LLM key to compare both on the stress test.")
     st.subheader("Current run")
