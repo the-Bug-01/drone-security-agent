@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Protocol
 
 from models import Detection
@@ -205,7 +206,8 @@ class LLMExtractor:
     * Falls back to the rule extractor for any frame the LLM fails on, and records that it did.
     """
 
-    BATCH = 25
+    BATCH = 60
+    RATE_LIMIT_WAITS = (20, 40)  # seconds to wait on HTTP 429 before retrying a batch
 
     def __init__(self, client):
         self.client = client
@@ -223,17 +225,23 @@ class LLMExtractor:
         todo = list(dict.fromkeys(t for t in texts if t not in self.cache))
         for i in range(0, len(todo), self.BATCH):
             chunk = todo[i:i + self.BATCH]
-            try:
-                self.calls += 1
-                listing = "\n".join(f"Frame {n}: {t}" for n, t in enumerate(chunk, start=1))
-                data = self.client.json(EXTRACTION_PROMPT.format(frames=listing), BATCH_SCHEMA)
-                by_no = {int(f.get("frame", 0)): f.get("objects") or [] for f in data.get("frames", [])}
-                for n, t in enumerate(chunk, start=1):
-                    if n in by_no:
-                        self.cache[t] = [self._to_det(o) for o in by_no[n]]
-            except Exception as e:  # network, quota, malformed JSON: keep the pipeline running
-                self.failures += 1
-                self.last_error = f"{type(e).__name__}: {str(e)[:300]}"
+            listing = "\n".join(f"Frame {n}: {t}" for n, t in enumerate(chunk, start=1))
+            for attempt in range(len(self.RATE_LIMIT_WAITS) + 1):
+                try:
+                    self.calls += 1
+                    data = self.client.json(EXTRACTION_PROMPT.format(frames=listing), BATCH_SCHEMA)
+                    by_no = {int(f.get("frame", 0)): f.get("objects") or [] for f in data.get("frames", [])}
+                    for n, t in enumerate(chunk, start=1):
+                        if n in by_no:
+                            self.cache[t] = [self._to_det(o) for o in by_no[n]]
+                    break
+                except Exception as e:  # network, quota, malformed JSON: keep the pipeline running
+                    self.last_error = f"{type(e).__name__}: {str(e)[:300]}"
+                    if getattr(e, "status_code", None) == 429 and attempt < len(self.RATE_LIMIT_WAITS):
+                        time.sleep(self.RATE_LIMIT_WAITS[attempt])  # free-tier per-minute quota: wait it out
+                        continue
+                    self.failures += 1
+                    break
         out = []
         for t in texts:
             if t not in self.cache:

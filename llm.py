@@ -67,7 +67,7 @@ class OpenAICompatClient(LLMClient):
 
         self.provider = provider
         self.model = model
-        kw = {"api_key": api_key, "max_retries": 5, "timeout": 90}
+        kw = {"api_key": api_key, "max_retries": 2, "timeout": 60}
         self.client = OpenAI(base_url=base_url, **kw) if base_url else OpenAI(**kw)
         self._mode = "json_schema"  # downgraded automatically if the provider rejects it
 

@@ -236,3 +236,110 @@ def test_rule_extractor_generalisation_gap_is_measured():
     ev = agent.evaluate()
     # The offline vocabulary misses most unseen wording; this is why the LLM extractor exists.
     assert ev["alert_recall"] < 0.6
+
+
+def test_llm_extractor_waits_and_retries_on_rate_limit():
+    class RateLimited(Exception):
+        status_code = 429
+
+    class Flaky:
+        label = "flaky"
+        n = 0
+        def json(self, prompt, schema):
+            Flaky.n += 1
+            if Flaky.n == 1:
+                raise RateLimited("quota")
+            return {"frames": [{"frame": 1, "objects": []}]}
+    ex = LLMExtractor(Flaky())
+    ex.RATE_LIMIT_WAITS = (0, 0)
+    assert ex.extract("Gate quiet at noon") == [] and ex.failures == 0 and Flaky.n == 2
+
+
+def _o(t, action=None, color=None, make=None, vclass=None, attrs=(), count=1):
+    return {"obj_type": t, "color": color, "make": make, "model": None, "vehicle_class": vclass,
+            "action": action, "attributes": list(attrs), "count": count}
+
+
+ORACLE = {  # what a correct LLM returns for the paraphrase scenario
+    "A hooded figure lurking by the entrance barrier.": [_o("person", "loitering", attrs=["dark hoodie"])],
+    "The hooded figure is still lurking at the entrance barrier.": [_o("person", "loitering", attrs=["dark hoodie"])],
+    "Someone scaling the boundary wall on the north side.": [_o("person", "climbing")],
+    "Navy pickup, looks like a Ford, rolls in through the gate.": [_o("vehicle", "entering", "blue", "Ford", "truck")],
+    "Courier drops a parcel by the front door and drives off.": [_o("person", "exiting", attrs=["uniform"]), _o("package", "unattended")],
+    "Hatchback idling in the fire lane with hazard lights on.": [_o("vehicle", "parked", vclass="car")],
+    "Navy Ford pickup arrives at the gate once more.": [_o("vehicle", "entering", "blue", "Ford", "truck")],
+    "Two guys with torches poking around the shed.": [_o("person", "walking", attrs=["flashlight"], count=2)],
+    "Roller shutter of the garage is up, lights still on.": [_o("door", "open")],
+}
+
+
+def test_pipeline_reaches_full_alert_recall_with_a_correct_llm():
+    """Checks that memory + rules work on LLM-shaped output, so the stress-test gap is only the extractor."""
+    class Oracle:
+        label = "oracle"
+        def json(self, prompt, schema):
+            frames = []
+            for line in prompt.split("Frames:\n", 1)[1].splitlines():
+                n, text = line.split(": ", 1)
+                frames.append({"frame": int(n.split()[1]), "objects": ORACLE.get(text, RuleLike(text))})
+            return {"frames": frames}
+
+    def RuleLike(text):  # routine frames: reuse the rule extractor's view
+        return [{"obj_type": d.obj_type, "color": d.color, "make": d.make, "model": d.model,
+                 "vehicle_class": d.vehicle_class, "action": d.action, "attributes": d.attributes,
+                 "count": d.count} for d in RuleExtractor().extract(text)]
+
+    agent = SecurityAgent(llm=Oracle())
+    agent.run(generate_frames(STRESS, n_frames=40))
+    ev = agent.evaluate()
+    assert ev["alert_recall"] == 1.0, ev
+    assert ev["alert_precision"] >= 0.8, ev
+
+
+# ------------------------------------------------------------------ incidents + tool-using agent
+from incidents import build_incidents
+from agent_loop import ToolAgent
+
+
+def test_incidents_group_related_alerts_and_rank_breach_first(day_agent):
+    incs = build_incidents(day_agent.alerts, day_agent.memory)
+    assert incs[0].title.startswith("Perimeter breach") and incs[0].risk >= 80
+    bay = [i for i in incs if "Night vehicle" in i.title][0]
+    assert len(bay.alerts) >= 3, "SUV, people and loitering alerts at the loading bay form one incident"
+    assert "Backyard 02:43" in incs[0].narrative, "memory follows the intruder after the alert"
+    assert sum(len(i.alerts) for i in incs) == len(day_agent.alerts)
+
+
+def test_tool_agent_calls_tools_then_answers(day_agent):
+    class Scripted:
+        label = "scripted"
+        def __init__(self):
+            self.prompts = []
+        def json(self, prompt, schema):
+            self.prompts.append(prompt)
+            if len(self.prompts) == 1:
+                return {"thought": "look up the truck", "action": "entity_history",
+                        "args": {"entity": "F150"}, "answer": None}
+            assert "17:20" in prompt, "the tool result is fed back to the model"
+            return {"thought": "done", "action": "final_answer", "args": {},
+                    "answer": "The blue Ford F150 (VEH-02) entered twice, at 07:32 and 17:20."}
+    run = ToolAgent(day_agent, Scripted()).ask("How often did the F150 come in?")
+    assert run.ok and "17:20" in run.answer
+    assert run.steps[0]["action"] == "entity_history" and run.steps[0]["result"][0]["gate_entries"] == 2
+
+
+def test_tool_agent_tools_cover_index_and_memory(day_agent):
+    ta = ToolAgent(day_agent, None)
+    assert ta.run_tool("search_detections", {"obj": "truck"})
+    assert all(r["time"] >= "22:00" for r in ta.run_tool("search_detections", {"start": "22:00", "end": "23:59"}))
+    assert ta.run_tool("list_alerts", {"night_only": "true", "zone": "Main gate"})
+    assert ta.run_tool("list_incidents", {})[0]["risk"] >= 80
+    assert ta.run_tool("day_stats", {})["frames"] == 80
+
+
+def test_tool_agent_reports_failure_so_caller_can_fall_back(day_agent):
+    class Down:
+        label = "down"
+        def json(self, *a):
+            raise ConnectionError("offline")
+    assert ToolAgent(day_agent, Down()).ask("anything?").ok is False

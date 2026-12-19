@@ -1,6 +1,7 @@
 """Streamlit dashboard for the Drone Security Analyst Agent."""
 from __future__ import annotations
 
+import json
 import os
 import time
 from datetime import datetime, timedelta
@@ -18,6 +19,8 @@ except Exception:
     pass
 
 from agent import SecurityAgent
+from agent_loop import ToolAgent
+from incidents import build_incidents, llm_narratives
 from llm import get_client
 from models import ZONES
 from rules import CONFIG, RULES, SEVERITY_ORDER
@@ -68,13 +71,16 @@ with st.sidebar:
 
 key = (scenario, n_frames, seed, use_llm)
 if run or st.session_state.get("key") != key:
-    with st.spinner("Processing frames: extract, remember, apply rules, index..."):
+    msg = ("Processing frames: Gemini reads them in batches of 25 (about 20-60 s on the free tier, cached after)..."
+           if use_llm else "Processing frames: extract, remember, apply rules, index...")
+    with st.spinner(msg):
         agent = SecurityAgent(llm=llm, use_llm_extraction=use_llm)
         frames = generate_frames(scenario, n_frames=n_frames, seed=int(seed))
         t0 = time.time()
         agent.run(frames)
         st.session_state.update(agent=agent, key=key, elapsed=time.time() - t0, chat=[],
-                                summary=agent.summary(), frame_idx=0)
+                                summary=agent.summary(), frame_idx=0,
+                                incidents=build_incidents(agent.alerts, agent.memory))
 agent: SecurityAgent = st.session_state.agent
 
 with st.sidebar:
@@ -113,7 +119,7 @@ c[3].metric("Critical / high alerts", f"{s['alerts_critical']} / {s['alerts_high
 c[4].metric("Alert recall vs truth", f"{ev['alert_recall']:.0%}")
 c[5].metric("Alert precision vs truth", f"{ev['alert_precision']:.0%}")
 
-tabs = st.tabs(["🎥 Live feed", "🚨 Alerts", "📜 Logs", "🗂️ Frame index", "🧠 Memory", "💬 Ask the agent",
+tabs = st.tabs(["🎥 Live feed", "🧩 Incidents", "🚨 Alerts", "📜 Logs", "🗂️ Frame index", "🧠 Memory", "💬 Ask the agent",
                 "🗺️ Telemetry", "🧪 Evaluation", "🏗️ How it works"])
 
 # ---------------------------------------------------------------------------- live feed
@@ -168,14 +174,47 @@ with tabs[0]:
                 fid = max(r.frame.frame_id for r in agent.results) + 1
                 ts = DAY + timedelta(hours=when.hour, minutes=when.minute)
                 r = agent.process(frame_from_text(fid, ts, zone, txt, battery_pct=batt))
+                st.session_state.incidents = build_incidents(agent.alerts, agent.memory)
                 st.write("Detected:", [f"{d.label} ({d.action})" for d in r.detections] or "nothing")
                 for a in r.alerts:
                     st.markdown(alert_card(a), unsafe_allow_html=True)
                 if not r.alerts:
                     st.success("No alert: the rules judged this frame safe.")
 
-# ---------------------------------------------------------------------------- alerts
+# ---------------------------------------------------------------------------- incidents
 with tabs[1]:
+    incs = st.session_state.incidents
+    st.caption("Related alerts are merged into incidents when they share an entity, or happen in the same or a "
+               "neighbouring zone within 20 minutes. Risk (0-100) rises with severity, night time, several "
+               "independent signals, more entities and movement between zones.")
+    if llm and incs:
+        if st.button(f"✨ Rewrite narratives with {llm.provider} (one request for all incidents)"):
+            frame_text = {r.frame.frame_id: r.frame.description for r in agent.results}
+            with st.spinner("Writing incident narratives..."):
+                n = llm_narratives(incs, llm, frame_text)
+            (st.success if n else st.error)(f"{n} narratives written by the LLM." if n else
+                                            "The LLM request failed; showing the template narratives.")
+    sec = [i for i in incs if i.category == "security"]
+    saf = [i for i in incs if i.category == "safety"]
+    ic = st.columns(3)
+    ic[0].metric("Security incidents", len(sec))
+    ic[1].metric("Highest risk", max((i.risk for i in incs), default=0))
+    ic[2].metric("Drone safety events", len(saf))
+    for inc in incs:
+        color = SEV_COLOR[inc.severity]
+        span = f"{inc.start:%H:%M}" + (f"–{inc.end:%H:%M}" if inc.end != inc.start else "")
+        st.markdown(
+            f"<div class='alert-card' style='--c:{color}'>"
+            f"<div style='display:flex;justify-content:space-between;align-items:center'>"
+            f"<b>{SEV_ICON[inc.severity]} {inc.incident_id} · {inc.title}</b>"
+            f"<span style='font-weight:700;color:{color}'>RISK {inc.risk}</span></div>"
+            f"<div style='background:#2a2f38;border-radius:4px;height:6px;margin:6px 0'>"
+            f"<div style='width:{inc.risk}%;background:{color};height:6px;border-radius:4px'></div></div>"
+            f"<div class='meta'>{span} · {len(inc.alerts)} alert(s) · entities: {', '.join(inc.entities) or '-'}</div>"
+            f"<div class='rec'>{inc.narrative}</div></div>", unsafe_allow_html=True)
+
+# ---------------------------------------------------------------------------- alerts
+with tabs[2]:
     a1, a2 = st.columns([3, 2])
     with a1:
         sev = st.multiselect("Severity", list(SEVERITY_ORDER), default=list(SEVERITY_ORDER))
@@ -199,7 +238,7 @@ with tabs[1]:
             st.altair_chart(ch, width="stretch")
 
 # ---------------------------------------------------------------------------- logs
-with tabs[2]:
+with tabs[3]:
     q = st.text_input("Filter logs", placeholder="e.g. F150, gate, package")
     logs = [l for l in agent.logs if not q or q.lower() in l.text.lower()]
     st.caption(f"{len(logs)} log lines")
@@ -207,7 +246,7 @@ with tabs[2]:
                         f"{', ' + l.entity_id if l.entity_id else ''}]</span></div>" for l in logs), unsafe_allow_html=True)
 
 # ---------------------------------------------------------------------------- frame index
-with tabs[3]:
+with tabs[4]:
     st.caption("Every frame and every detection is stored in SQLite (with an FTS5 full-text index). "
                "Query by object, zone, time window or free text.")
     qc = st.columns([2, 2, 1, 1, 2])
@@ -242,7 +281,7 @@ with tabs[3]:
             st.error(str(e))
 
 # ---------------------------------------------------------------------------- memory
-with tabs[4]:
+with tabs[5]:
     st.caption("Cross-frame memory re-identifies objects (by colour/make/model for vehicles, clothing cues for "
                "people, location+time for anonymous objects), so the agent can count visits and measure dwell time.")
     ents = list(agent.memory.entities.values())
@@ -267,12 +306,17 @@ with tabs[4]:
         st.altair_chart(lines + ch, width="stretch")
 
 # ---------------------------------------------------------------------------- Q&A
-with tabs[5]:
-    st.caption("Questions are mapped to index queries (by object, zone, time window or free text) and to the "
-               "memory. With an LLM connected, the model phrases the answer from the retrieved records only.")
+with tabs[6]:
+    if llm:
+        agent_mode = st.toggle("🤖 Agent mode: the LLM chooses which tools to call (index search, memory, alerts, "
+                               "incidents) and shows its steps", value=True)
+    else:
+        agent_mode = False
+        st.caption("Offline mode: questions are mapped to index queries by a rule-based router. Connect an LLM "
+                   "to switch on the tool-using agent.")
     examples = ["What objects were in the video?", "Show all truck events", "How many times did the blue Ford F150 enter?",
-                "Show alerts at night", "What happened between 22:00 and 23:59?", "When was the dog seen?",
-                "Anything with a hoodie?", "What should I do?"]
+                "What was the most serious incident and what should I do?", "What happened between 22:00 and 23:59?",
+                "Where did the person with the backpack go?", "Anything with a hoodie?", "Show alerts at night"]
     ec = st.columns(4)
     clicked = None
     for i, ex in enumerate(examples):
@@ -280,19 +324,43 @@ with tabs[5]:
             clicked = ex
     question = st.chat_input("Ask the agent about the day...") or clicked
     if question:
-        ans = agent.ask(question)
-        st.session_state.chat.append((question, ans))
-    for qn, ans in reversed(st.session_state.chat):
+        steps, note = [], ""
+        if agent_mode:
+            with st.spinner("Agent is working (each step is one LLM call)..."):
+                run = ToolAgent(agent, llm).ask(question)
+            if run.ok:
+                ans_text, rows, tool, steps = run.answer, [], f"agent · {len(run.steps)} tool call(s)", run.steps
+            else:
+                fb = agent._answer_offline(question)
+                ans_text, rows, tool, steps = fb.text, fb.rows, fb.tool + " (fallback)", run.steps
+                note = "The LLM agent failed (likely the free-tier rate limit), so the rule-based router answered."
+        else:
+            a = agent.ask(question)
+            ans_text, rows, tool = a.text, a.rows, a.tool
+        st.session_state.chat.append({"q": question, "text": ans_text, "rows": rows, "tool": tool,
+                                      "steps": steps, "note": note})
+    for item in reversed(st.session_state.chat):
         with st.chat_message("user"):
-            st.write(qn)
+            st.write(item["q"])
         with st.chat_message("assistant", avatar="🛰️"):
-            st.write(ans.text)
-            if ans.rows:
-                with st.expander(f"{len(ans.rows)} supporting records · tool: {ans.tool}"):
-                    st.dataframe(pd.DataFrame(ans.rows), width="stretch", hide_index=True)
+            st.write(item["text"])
+            if item["note"]:
+                st.caption("⚠️ " + item["note"])
+            if item["steps"]:
+                with st.expander(f"🔎 Agent trace: {len(item['steps'])} tool call(s)"):
+                    for n, stp in enumerate(item["steps"], start=1):
+                        st.markdown(f"**{n}. {stp['action']}**(`{json.dumps(stp['args'])}`)  \n_{stp['thought']}_")
+                        res = stp["result"]
+                        if isinstance(res, list) and res and isinstance(res[0], dict):
+                            st.dataframe(pd.DataFrame(res).astype(str), width="stretch", hide_index=True)
+                        else:
+                            st.json(res)
+            if item["rows"]:
+                with st.expander(f"{len(item['rows'])} supporting records · {item['tool']}"):
+                    st.dataframe(pd.DataFrame(item["rows"]), width="stretch", hide_index=True)
 
 # ---------------------------------------------------------------------------- telemetry
-with tabs[6]:
+with tabs[7]:
     tdf = pd.DataFrame([r.frame.telemetry.to_dict() | {"frame": r.frame.frame_id, "alerts": len(r.alerts)}
                         for r in agent.results])
     tdf["ts"] = pd.to_datetime(tdf["ts"])
@@ -315,7 +383,7 @@ with tabs[6]:
         st.caption("Dashed red lines are the safety limits used by the drone-safety rules.")
 
 # ---------------------------------------------------------------------------- evaluation
-with tabs[7]:
+with tabs[8]:
     st.markdown("""
 The simulator attaches ground truth (objects and expected alerts) to every frame, so each run is scored.
 Three scenarios test different things:
@@ -325,15 +393,28 @@ Three scenarios test different things:
 * **Paraphrase stress test**: the same events in wording the offline vocabulary was never written for.
   It measures how far rules generalise and what the LLM extractor adds.
 """)
+    if llm:
+        st.caption("With the LLM on, the first benchmark run makes a few batched Gemini requests (up to ~2 minutes "
+                   "on the free tier). Repeat runs are instant because answers are cached.")
     if st.button("Run the benchmark on all scenarios"):
         rows = []
         modes = [("rules (offline)", None)] + ([(f"LLM ({llm.label})", llm)] if llm else [])
         prog = st.progress(0.0)
+        bench_frames = {sc: generate_frames(sc, n_frames=40 if "stress" in sc.lower() else 80) for sc in SCENARIOS}
+        if llm:
+            # One batched pass over every unique frame text in all scenarios: usually a single LLM request,
+            # which keeps the free tier's per-minute quota happy. Later runs reuse the cache.
+            from extractor import LLMExtractor
+            with st.spinner("Gemini is reading all scenario frames in one batch..."):
+                pre = LLMExtractor(llm)
+                pre.extract_many([f.description for fr in bench_frames.values() for f in fr])
+            if pre.failures:
+                st.error(f"LLM batch failed: {pre.last_error}")
         for i, (sc) in enumerate(SCENARIOS):
             for mname, client in modes:
                 a = SecurityAgent(llm=client, use_llm_extraction=client is not None)
                 t0 = time.time()
-                a.run(generate_frames(sc, n_frames=40 if "stress" in sc.lower() else 80))
+                a.run(bench_frames[sc])
                 e = a.evaluate()
                 nfb = sum(1 for r in a.results for d in r.detections if d.source == "rules-fallback")
                 nllm = sum(1 for r in a.results for d in r.detections if d.source == "llm")
@@ -354,7 +435,7 @@ Three scenarios test different things:
     st.json(ev)
 
 # ---------------------------------------------------------------------------- architecture
-with tabs[8]:
+with tabs[9]:
     st.graphviz_chart("""
 digraph G {
   rankdir=LR; bgcolor="transparent";
@@ -366,10 +447,12 @@ digraph G {
   rules [label="Rule engine\\nsecurity + drone safety\\ncooldown dedup"];
   idx [label="SQLite frame index\\n+ FTS5 search"];
   out [label="Alerts, logs,\\nrecommendations"];
-  qa [label="Summary + Q&A\\n(retrieve, then LLM phrases)"];
+  inc [label="Incident correlation\\nrisk score + narrative"];
+  qa [label="Tool-using agent\\n(LLM picks tools:\\nindex, memory, incidents)"];
   ui [label="Streamlit dashboard"];
   sim -> ext -> mem -> rules -> out -> ui;
   ext -> idx; mem -> idx; rules -> idx;
+  rules -> inc -> ui; inc -> qa;
   idx -> qa; mem -> qa; qa -> ui;
 }""")
     st.subheader("Alert rules")

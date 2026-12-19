@@ -178,9 +178,17 @@ class SecurityAgent:
 
         if re.search(r"summar|what happened|overview|recap", ql) and not (obj or zone or start or night_only):
             return Answer(self.template_summary(), [], "summary")
+        if re.search(r"incident|most serious|worst|riskiest|highest risk", ql):
+            from incidents import build_incidents
+            incs = build_incidents(self.alerts, self.memory)
+            if not incs:
+                return Answer("No incidents today.", [], "incidents")
+            top = incs[0]
+            rows = [{"id": i.incident_id, "risk": i.risk, "title": i.title, "narrative": i.narrative} for i in incs]
+            return Answer(f"Most serious: {top.incident_id} {top.title} (risk {top.risk}). {top.narrative}", rows, "incidents")
         if re.search(r"recommend|what should|advice|action", ql):
             return Answer(" ".join(self.recommendations()), [], "recommendations")
-        if "alert" in ql or "incident" in ql or "suspicious" in ql:
+        if "alert" in ql or "suspicious" in ql:
             rows = nightf(self.index.query_alerts(start=start, end=end))
             if zone:
                 rows = [r for r in rows if r["zone"] == zone]
@@ -291,9 +299,9 @@ def parse_time_window(q: str, day: datetime) -> tuple[datetime | None, datetime 
     return None, None
 
 
-OBJECT_WORDS = ["f150", "f-150", "ford", "truck", "pickup", "suv", "sedan", "van", "car", "vehicle", "people", "person",
-                "intruder", "dog", "cat", "animal", "package", "parcel", "door", "hoodie", "backpack", "flashlight",
-                "blue", "red", "black", "white", "silver"]
+OBJECT_WORDS = ["hoodie", "backpack", "flashlight", "hi-vis", "uniform", "f150", "f-150", "ford", "truck", "pickup",
+                "suv", "sedan", "van", "car", "vehicle", "dog", "cat", "animal", "package", "parcel", "door",
+                "people", "person", "intruder", "blue", "red", "black", "white", "silver"]
 
 
 def parse_object(q: str) -> str | None:
